@@ -24,16 +24,18 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var (
-	baseURL    = flag.String("url", "http://localhost:8008", "Dendrite base URL")
-	adminToken = flag.String("admin-token", "", "Admin access token (from shared secret registration)")
-	numUsers   = flag.Int("users", 10, "Number of test users to create")
-	numRooms   = flag.Int("rooms", 100, "Number of rooms for room creation benchmark")
-	concurrent = flag.Int("concurrent", 10, "Number of concurrent room creation workers")
+	baseURL      = flag.String("url", "http://localhost:8008", "Dendrite base URL")
+	adminToken   = flag.String("admin-token", "", "Admin access token (from shared secret registration)")
+	numUsers     = flag.Int("users", 10, "Number of test users to create")
+	numRooms     = flag.Int("rooms", 100, "Number of rooms for room creation benchmark")
+	concurrent   = flag.Int("concurrent", 10, "Number of concurrent room creation workers")
 	sharedSecret = flag.String("shared-secret", "", "Registration shared secret (for creating test users)")
+	scaleTest    = flag.Bool("scale-test", false, "Run admin join scale test (10, 100, 1000, 10000 rooms)")
 )
 
 type benchResult struct {
@@ -239,6 +241,164 @@ func (c *client) adminJoin(roomID, userID string) (time.Duration, error) {
 	return elapsed, nil
 }
 
+func createRoomsConcurrently(users []*client, count, workers int, prefix string) []string {
+	rooms := make([]string, count)
+	roomChan := make(chan int, count)
+	for i := 0; i < count; i++ {
+		roomChan <- i
+	}
+	close(roomChan)
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var created int64
+	var errors int64
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			c := users[workerID%len(users)]
+			for i := range roomChan {
+				roomID, _, err := c.createRoom(fmt.Sprintf("%s-%d", prefix, i))
+				if err != nil {
+					atomic.AddInt64(&errors, 1)
+					n := atomic.AddInt64(&created, 1)
+					if errors <= 3 {
+						fmt.Fprintf(os.Stderr, "  Room %d error: %v\n", i, err)
+					}
+					if n%1000 == 0 || int(n) == count {
+						fmt.Printf("  Progress: %d/%d rooms (errors: %d)\n", n, count, atomic.LoadInt64(&errors))
+					}
+				} else {
+					mu.Lock()
+					rooms[i] = roomID
+					mu.Unlock()
+					n := atomic.AddInt64(&created, 1)
+					if n%1000 == 0 || int(n) == count {
+						fmt.Printf("  Progress: %d/%d rooms\n", n, count)
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	return rooms
+}
+
+func runScaleTest(adminClient *client, users []*client) {
+	scales := []int{10, 100, 1000, 10000}
+	maxRooms := scales[len(scales)-1]
+	workers := 30
+
+	fmt.Println("=== Admin Join Scale Test ===")
+	fmt.Printf("  Scales: %v\n", scales)
+	fmt.Printf("  Target: join one user into all rooms progressively\n\n")
+
+	// Step 1: Create all rooms concurrently.
+	fmt.Printf("Phase 1: Creating %d rooms (%d workers)...\n", maxRooms, workers)
+	createStart := time.Now()
+	rooms := createRoomsConcurrently(users, maxRooms, workers, "scale")
+	createElapsed := time.Since(createStart)
+
+	// Count valid rooms.
+	validRooms := 0
+	for _, r := range rooms {
+		if r != "" {
+			validRooms++
+		}
+	}
+	fmt.Printf("  Done: %d rooms created in %v (%.1f rooms/sec)\n\n",
+		validRooms, createElapsed.Round(time.Second),
+		float64(validRooms)/createElapsed.Seconds())
+
+	// Step 2: Progressive admin join — measure latency at each scale tier.
+	targetUser := users[0]
+	prevScale := 0
+	var allJoinResults []*benchResult
+
+	for _, scale := range scales {
+		batchSize := scale - prevScale
+		fmt.Printf("Phase 2: Joining user into rooms %d→%d (batch: %d, total: %d)...\n",
+			prevScale+1, scale, batchSize, scale)
+
+		result := &benchResult{
+			Name: fmt.Sprintf("Admin Join (rooms %d→%d, total %d)", prevScale+1, scale, scale),
+		}
+
+		batchStart := time.Now()
+		for i := prevScale; i < scale; i++ {
+			if rooms[i] == "" {
+				result.Errors++
+				result.Count++
+				continue
+			}
+			elapsed, err := adminClient.adminJoin(rooms[i], targetUser.userID)
+			result.Count++
+			if err != nil {
+				result.Errors++
+				if result.Errors <= 3 {
+					fmt.Fprintf(os.Stderr, "  Join error at room %d: %v\n", i, err)
+				}
+			} else {
+				result.Durations = append(result.Durations, elapsed)
+			}
+			done := i - prevScale + 1
+			if done%100 == 0 || done == batchSize {
+				fmt.Printf("  Progress: %d/%d joins\n", done, batchSize)
+			}
+		}
+		result.TotalTime = time.Since(batchStart)
+		result.Print()
+		allJoinResults = append(allJoinResults, result)
+
+		// Measure sync latency at this scale checkpoint.
+		syncStart := time.Now()
+		_, code, syncErr := targetUser.do("GET", "/_matrix/client/v3/sync?timeout=0", nil)
+		syncElapsed := time.Since(syncStart)
+		if syncErr != nil || code != 200 {
+			fmt.Printf("  Sync at %d rooms: error (%v, status %d)\n", scale, syncErr, code)
+		} else {
+			fmt.Printf("  Sync at %d rooms: %v\n", scale, syncElapsed.Round(time.Millisecond))
+		}
+		fmt.Println()
+
+		prevScale = scale
+	}
+
+	// Summary table.
+	fmt.Println(strings.Repeat("=", 78))
+	fmt.Println("SCALE TEST SUMMARY")
+	fmt.Println(strings.Repeat("=", 78))
+	fmt.Printf("%-38s  %8s  %8s  %8s  %6s  %6s\n",
+		"Tier", "Mean", "P50", "P95", "P99", "Errors")
+	fmt.Println(strings.Repeat("-", 78))
+	for _, r := range allJoinResults {
+		fmt.Printf("%-38s  %8v  %8v  %8v  %6v  %6d\n",
+			r.Name,
+			r.Mean().Round(time.Millisecond),
+			r.P(50).Round(time.Millisecond),
+			r.P(95).Round(time.Millisecond),
+			r.P(99).Round(time.Millisecond),
+			r.Errors,
+		)
+	}
+	fmt.Println(strings.Repeat("=", 78))
+
+	// Total stats.
+	var totalJoins int
+	var totalErrors int
+	var totalTime time.Duration
+	for _, r := range allJoinResults {
+		totalJoins += len(r.Durations)
+		totalErrors += r.Errors
+		totalTime += r.TotalTime
+	}
+	fmt.Printf("\nTotal: %d joins in %v (%d errors)\n",
+		totalJoins, totalTime.Round(time.Second), totalErrors)
+	fmt.Printf("Room creation: %d rooms in %v\n", validRooms, createElapsed.Round(time.Second))
+}
+
 func main() {
 	flag.Parse()
 
@@ -248,16 +408,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Println("Dendrite Performance Benchmark")
-	fmt.Printf("  URL:        %s\n", *baseURL)
-	fmt.Printf("  Users:      %d\n", *numUsers)
-	fmt.Printf("  Rooms:      %d\n", *numRooms)
-	fmt.Printf("  Concurrent: %d\n", *concurrent)
-	fmt.Println()
-
 	adminClient := newClient(*baseURL, *adminToken)
 
-	// Verify connection
+	// Verify connection.
 	_, code, err := adminClient.do("GET", "/_matrix/client/v3/login", nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Cannot connect to %s: %v\n", *baseURL, err)
@@ -269,7 +422,7 @@ func main() {
 	}
 	fmt.Println("Connected to server.")
 
-	// Create test users
+	// Create test users.
 	fmt.Printf("Creating %d test users...\n", *numUsers)
 	users := make([]*client, *numUsers)
 	for i := 0; i < *numUsers; i++ {
@@ -277,13 +430,12 @@ func main() {
 		username := fmt.Sprintf("benchuser_%d", i)
 		password := fmt.Sprintf("benchpass_%d", i)
 
-		// Try login first (user may already exist from create-account)
-		err := c.login(username, password)
-		if err != nil {
-			// Try registration
-			err = c.register(username, password)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Cannot create/login user %s: %v\n", username, err)
+		// Try login first (user may already exist).
+		loginErr := c.login(username, password)
+		if loginErr != nil {
+			regErr := c.register(username, password)
+			if regErr != nil {
+				fmt.Fprintf(os.Stderr, "Cannot create/login user %s: %v\n", username, regErr)
 				os.Exit(1)
 			}
 		}
@@ -291,16 +443,29 @@ func main() {
 	}
 	fmt.Printf("  %d users ready.\n\n", len(users))
 
-	// Benchmark 1: Sequential room creation
+	if *scaleTest {
+		runScaleTest(adminClient, users)
+		return
+	}
+
+	// Standard benchmarks.
+	fmt.Println("Dendrite Performance Benchmark")
+	fmt.Printf("  URL:        %s\n", *baseURL)
+	fmt.Printf("  Users:      %d\n", *numUsers)
+	fmt.Printf("  Rooms:      %d\n", *numRooms)
+	fmt.Printf("  Concurrent: %d\n", *concurrent)
+	fmt.Println()
+
+	// Benchmark 1: Sequential room creation.
 	fmt.Println("Benchmark 1: Sequential room creation")
 	seqResult := &benchResult{Name: "Sequential Room Creation"}
 	start := time.Now()
 	for i := 0; i < *numRooms; i++ {
-		_, elapsed, err := users[i%len(users)].createRoom(fmt.Sprintf("bench-seq-%d", i))
+		_, elapsed, createErr := users[i%len(users)].createRoom(fmt.Sprintf("bench-seq-%d", i))
 		seqResult.Count++
-		if err != nil {
+		if createErr != nil {
 			seqResult.Errors++
-			fmt.Fprintf(os.Stderr, "  Error creating room %d: %v\n", i, err)
+			fmt.Fprintf(os.Stderr, "  Error creating room %d: %v\n", i, createErr)
 		} else {
 			seqResult.Durations = append(seqResult.Durations, elapsed)
 		}
@@ -311,7 +476,7 @@ func main() {
 	seqResult.TotalTime = time.Since(start)
 	seqResult.Print()
 
-	// Benchmark 2: Concurrent room creation
+	// Benchmark 2: Concurrent room creation.
 	fmt.Printf("\nBenchmark 2: Concurrent room creation (%d workers)\n", *concurrent)
 	concResult := &benchResult{Name: fmt.Sprintf("Concurrent Room Creation (%d workers)", *concurrent)}
 	var mu sync.Mutex
@@ -329,10 +494,10 @@ func main() {
 			defer wg.Done()
 			c := users[workerID%len(users)]
 			for i := range roomChan {
-				_, elapsed, err := c.createRoom(fmt.Sprintf("bench-conc-%d", i))
+				_, elapsed, createErr := c.createRoom(fmt.Sprintf("bench-conc-%d", i))
 				mu.Lock()
 				concResult.Count++
-				if err != nil {
+				if createErr != nil {
 					concResult.Errors++
 				} else {
 					concResult.Durations = append(concResult.Durations, elapsed)
@@ -345,15 +510,15 @@ func main() {
 	concResult.TotalTime = time.Since(start)
 	concResult.Print()
 
-	// Benchmark 3: Initial sync with varying room counts
+	// Benchmark 3: Initial sync.
 	fmt.Println("\nBenchmark 3: Initial sync latency")
 	syncResult := &benchResult{Name: "Initial Sync"}
 	for _, user := range users {
-		elapsed, err := user.initialSync()
+		elapsed, syncErr := user.initialSync()
 		syncResult.Count++
-		if err != nil {
+		if syncErr != nil {
 			syncResult.Errors++
-			fmt.Fprintf(os.Stderr, "  Sync error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "  Sync error: %v\n", syncErr)
 		} else {
 			syncResult.Durations = append(syncResult.Durations, elapsed)
 		}
@@ -367,22 +532,21 @@ func main() {
 	}()
 	syncResult.Print()
 
-	// Benchmark 4: Admin join API
+	// Benchmark 4: Admin join API.
 	fmt.Println("\nBenchmark 4: Admin join API")
 	joinResult := &benchResult{Name: "Admin Join"}
-	// Create a target room
 	targetRoomID, _, err := adminClient.createRoom("bench-admin-join-target")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Cannot create target room: %v\n", err)
 	} else {
 		start = time.Now()
 		for i, user := range users {
-			elapsed, err := adminClient.adminJoin(targetRoomID, user.userID)
+			elapsed, joinErr := adminClient.adminJoin(targetRoomID, user.userID)
 			joinResult.Count++
-			if err != nil {
+			if joinErr != nil {
 				joinResult.Errors++
 				if i < 3 {
-					fmt.Fprintf(os.Stderr, "  Join error for %s: %v\n", user.userID, err)
+					fmt.Fprintf(os.Stderr, "  Join error for %s: %v\n", user.userID, joinErr)
 				}
 			} else {
 				joinResult.Durations = append(joinResult.Durations, elapsed)
@@ -392,7 +556,7 @@ func main() {
 		joinResult.Print()
 	}
 
-	// Summary
+	// Summary.
 	fmt.Println("\n" + strings.Repeat("=", 60))
 	fmt.Println("BENCHMARK SUMMARY")
 	fmt.Println(strings.Repeat("=", 60))
