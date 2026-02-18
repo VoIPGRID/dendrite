@@ -61,6 +61,26 @@ func LoginFromJSONReader(
 			UserAPI: userAPI,
 			Config:  cfg,
 		}
+	case authtypes.LoginTypeVoysSingleUser:
+		if cfg.VoysSSOURL == "" {
+			err := util.JSONResponse{
+				Code: http.StatusBadRequest,
+				JSON: spec.InvalidParam("nl.voys.single_user login is not configured"),
+			}
+			return nil, nil, &err
+		}
+		voysAPI, ok := useraccountAPI.(VoysUserAPI)
+		if !ok {
+			err := util.JSONResponse{
+				Code: http.StatusInternalServerError,
+				JSON: spec.InternalServerError{},
+			}
+			return nil, nil, &err
+		}
+		typ = &LoginTypeVoysSingleUser{
+			Config:  cfg,
+			UserAPI: voysAPI,
+		}
 	case authtypes.LoginTypeApplicationService:
 		token, err := ExtractAccessToken(req)
 		if err != nil {

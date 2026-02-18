@@ -12,6 +12,7 @@ import (
 
 	"github.com/element-hq/dendrite/internal"
 	"github.com/element-hq/dendrite/internal/eventutil"
+	"github.com/element-hq/dendrite/roomserver/types"
 	"github.com/gorilla/mux"
 	"github.com/matrix-org/gomatrixserverlib"
 	"github.com/matrix-org/gomatrixserverlib/spec"
@@ -601,4 +602,403 @@ func parseUint64OrDefault(input string, defaultValue uint64) uint64 {
 		return defaultValue
 	}
 	return v
+}
+
+// AdminJoinRoom implements POST /_synapse/admin/v1/join/{roomID}
+func AdminJoinRoom(
+	req *http.Request, device *api.Device,
+	rsAPI roomserverAPI.ClientRoomserverAPI,
+	profileAPI userapi.ClientUserAPI,
+	cfg *config.ClientAPI,
+) util.JSONResponse {
+	vars, err := httputil.URLDecodeMapValues(mux.Vars(req))
+	if err != nil {
+		return util.ErrorResponse(err)
+	}
+	roomID := vars["roomID"]
+
+	var request struct {
+		UserID string `json:"user_id"`
+	}
+	if err = json.NewDecoder(req.Body).Decode(&request); err != nil {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.BadJSON("Failed to decode request body: " + err.Error()),
+		}
+	}
+	if request.UserID == "" {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.MissingParam("Missing 'user_id' field"),
+		}
+	}
+
+	profile, err := profileAPI.QueryProfile(req.Context(), request.UserID)
+	joinReq := roomserverAPI.PerformJoinRequest{
+		RoomIDOrAlias: roomID,
+		UserID:        request.UserID,
+		Content:       map[string]interface{}{},
+	}
+	if err == nil {
+		joinReq.Content["displayname"] = profile.DisplayName
+		joinReq.Content["avatar_url"] = profile.AvatarURL
+	}
+
+	joinedRoomID, _, joinErr := rsAPI.PerformJoin(req.Context(), &joinReq)
+	if joinErr != nil {
+		switch e := joinErr.(type) {
+		case roomserverAPI.ErrInvalidID:
+			return util.JSONResponse{
+				Code: http.StatusBadRequest,
+				JSON: spec.Unknown(e.Error()),
+			}
+		case roomserverAPI.ErrNotAllowed:
+			return util.JSONResponse{
+				Code: http.StatusForbidden,
+				JSON: spec.Forbidden(e.Error()),
+			}
+		case eventutil.ErrRoomNoExists:
+			return util.JSONResponse{
+				Code: http.StatusNotFound,
+				JSON: spec.NotFound(e.Error()),
+			}
+		default:
+			logrus.WithError(joinErr).WithField("roomID", roomID).Error("Failed to admin join room")
+			return util.JSONResponse{
+				Code: http.StatusInternalServerError,
+				JSON: spec.InternalServerError{},
+			}
+		}
+	}
+
+	return util.JSONResponse{
+		Code: http.StatusOK,
+		JSON: map[string]interface{}{
+			"room_id": joinedRoomID,
+		},
+	}
+}
+
+// AdminMakeRoomAdmin implements POST /_synapse/admin/v1/rooms/{roomID}/make_room_admin
+func AdminMakeRoomAdmin(
+	req *http.Request,
+	rsAPI roomserverAPI.ClientRoomserverAPI,
+	cfg *config.ClientAPI,
+) util.JSONResponse {
+	vars, err := httputil.URLDecodeMapValues(mux.Vars(req))
+	if err != nil {
+		return util.ErrorResponse(err)
+	}
+	roomID := vars["roomID"]
+
+	var request struct {
+		UserID string `json:"user_id"`
+	}
+	if err = json.NewDecoder(req.Body).Decode(&request); err != nil {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.BadJSON("Failed to decode request body: " + err.Error()),
+		}
+	}
+	if request.UserID == "" {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.MissingParam("Missing 'user_id' field"),
+		}
+	}
+
+	// Fetch current power_levels state event.
+	plTuple := gomatrixserverlib.StateKeyTuple{EventType: spec.MRoomPowerLevels, StateKey: ""}
+	var stateRes roomserverAPI.QueryCurrentStateResponse
+	if err = rsAPI.QueryCurrentState(req.Context(), &roomserverAPI.QueryCurrentStateRequest{
+		RoomID:      roomID,
+		StateTuples: []gomatrixserverlib.StateKeyTuple{plTuple},
+	}, &stateRes); err != nil {
+		logrus.WithError(err).Error("Failed to query current state")
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	plEvent, ok := stateRes.StateEvents[plTuple]
+	if !ok || plEvent == nil {
+		return util.JSONResponse{
+			Code: http.StatusNotFound,
+			JSON: spec.NotFound("Room has no power_levels event"),
+		}
+	}
+
+	// Parse current power levels.
+	var powerLevels map[string]interface{}
+	if err = json.Unmarshal(plEvent.Content(), &powerLevels); err != nil {
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	// Set the target user to PL 100.
+	users, _ := powerLevels["users"].(map[string]interface{})
+	if users == nil {
+		users = make(map[string]interface{})
+	}
+	users[request.UserID] = 100
+	powerLevels["users"] = users
+
+	// Find a sender who can send power_levels events (PL >= events_required PL for m.room.power_levels).
+	eventsRequired, _ := powerLevels["events"].(map[string]interface{})
+	var plRequired float64 = 50 // default state_default
+	if val, ok := eventsRequired[spec.MRoomPowerLevels]; ok {
+		plRequired, _ = val.(float64)
+	} else if val, ok := powerLevels["state_default"]; ok {
+		plRequired, _ = val.(float64)
+	}
+
+	var senderUserID string
+	for userID, pl := range users {
+		plVal, _ := pl.(float64)
+		if userID == request.UserID {
+			continue // skip target, they might not have sufficient PL yet
+		}
+		if plVal >= plRequired {
+			senderUserID = userID
+			break
+		}
+	}
+	if senderUserID == "" {
+		// Fall back to target user if they already have sufficient PL, or the room creator.
+		for userID, pl := range users {
+			plVal, _ := pl.(float64)
+			if plVal >= plRequired {
+				senderUserID = userID
+				break
+			}
+		}
+	}
+	if senderUserID == "" {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.Unknown("No user with sufficient power level found to send power_levels event"),
+		}
+	}
+
+	// Build the new power_levels state event.
+	validRoomID, err := spec.NewRoomID(roomID)
+	if err != nil {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.InvalidParam("Invalid room ID"),
+		}
+	}
+
+	fullSenderID, err := spec.NewUserID(senderUserID, true)
+	if err != nil {
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	// Get the sender ID for the room (handles pseudo ID rooms).
+	senderID, err := rsAPI.QuerySenderIDForUser(req.Context(), *validRoomID, *fullSenderID)
+	if err != nil || senderID == nil {
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.Unknown("Failed to resolve sender ID: " + err.Error()),
+		}
+	}
+
+	identity, err := rsAPI.SigningIdentityFor(req.Context(), *validRoomID, *fullSenderID)
+	if err != nil {
+		logrus.WithError(err).Error("Failed to get signing identity")
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	stateKey := ""
+	proto := gomatrixserverlib.ProtoEvent{
+		SenderID: string(*senderID),
+		RoomID:   roomID,
+		Type:     spec.MRoomPowerLevels,
+		StateKey: &stateKey,
+	}
+	if err = proto.SetContent(powerLevels); err != nil {
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	var queryRes roomserverAPI.QueryLatestEventsAndStateResponse
+	e, err := eventutil.QueryAndBuildEvent(req.Context(), &proto, &identity, time.Now(), rsAPI, &queryRes)
+	if err != nil {
+		logrus.WithError(err).Error("Failed to build power_levels event")
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	if err = roomserverAPI.SendEvents(
+		req.Context(), rsAPI,
+		roomserverAPI.KindNew,
+		[]*types.HeaderedEvent{e},
+		cfg.Matrix.ServerName,
+		fullSenderID.Domain(),
+		fullSenderID.Domain(),
+		nil, false,
+	); err != nil {
+		logrus.WithError(err).Error("Failed to send power_levels event")
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	return util.JSONResponse{
+		Code: http.StatusOK,
+		JSON: struct{}{},
+	}
+}
+
+// AdminGetRoomMembers implements GET /_synapse/admin/v1/rooms/{roomID}/members
+func AdminGetRoomMembers(
+	req *http.Request,
+	rsAPI roomserverAPI.ClientRoomserverAPI,
+) util.JSONResponse {
+	vars, err := httputil.URLDecodeMapValues(mux.Vars(req))
+	if err != nil {
+		return util.ErrorResponse(err)
+	}
+	roomID := vars["roomID"]
+
+	var membershipsRes roomserverAPI.QueryMembershipsForRoomResponse
+	if err = rsAPI.QueryMembershipsForRoom(req.Context(), &roomserverAPI.QueryMembershipsForRoomRequest{
+		JoinedOnly: true,
+		RoomID:     roomID,
+	}, &membershipsRes); err != nil {
+		logrus.WithError(err).Error("Failed to query room memberships")
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	validRoomID, err := spec.NewRoomID(roomID)
+	if err != nil {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.InvalidParam("Invalid room ID"),
+		}
+	}
+
+	members := make([]string, 0, len(membershipsRes.JoinEvents))
+	for _, ev := range membershipsRes.JoinEvents {
+		userID, err := rsAPI.QueryUserIDForSender(req.Context(), *validRoomID, spec.SenderID(ev.Sender))
+		if err != nil || userID == nil {
+			continue
+		}
+		members = append(members, userID.String())
+	}
+
+	return util.JSONResponse{
+		Code: http.StatusOK,
+		JSON: map[string]interface{}{
+			"members": members,
+			"total":   len(members),
+		},
+	}
+}
+
+// AdminDeactivateUser implements POST /_synapse/admin/v1/deactivate/{userID}
+func AdminDeactivateUser(
+	req *http.Request,
+	cfg *config.ClientAPI,
+	userAPI userapi.ClientUserAPI,
+	rsAPI roomserverAPI.ClientRoomserverAPI,
+) util.JSONResponse {
+	vars, err := httputil.URLDecodeMapValues(mux.Vars(req))
+	if err != nil {
+		return util.ErrorResponse(err)
+	}
+	userID := vars["userID"]
+
+	localpart, serverName, err := cfg.Matrix.SplitLocalID('@', userID)
+	if err != nil {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.InvalidParam(err.Error()),
+		}
+	}
+
+	// Evacuate user from all rooms.
+	_, err = rsAPI.PerformAdminEvacuateUser(req.Context(), userID)
+	if err != nil {
+		logrus.WithError(err).WithField("userID", userID).Error("Failed to evacuate user")
+		// Continue with deactivation even if evacuation fails partially.
+	}
+
+	// Deactivate the account.
+	var deactivateRes api.PerformAccountDeactivationResponse
+	if err = userAPI.PerformAccountDeactivation(req.Context(), &api.PerformAccountDeactivationRequest{
+		Localpart:  localpart,
+		ServerName: serverName,
+	}, &deactivateRes); err != nil {
+		logrus.WithError(err).WithField("userID", userID).Error("Failed to deactivate account")
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	return util.JSONResponse{
+		Code: http.StatusOK,
+		JSON: map[string]interface{}{
+			"id_server_unbind_result": "no-support",
+		},
+	}
+}
+
+// AdminDeleteRoom implements DELETE /_synapse/admin/v2/rooms/{roomID}
+func AdminDeleteRoom(
+	req *http.Request,
+	rsAPI roomserverAPI.ClientRoomserverAPI,
+) util.JSONResponse {
+	vars, err := httputil.URLDecodeMapValues(mux.Vars(req))
+	if err != nil {
+		return util.ErrorResponse(err)
+	}
+	roomID := vars["roomID"]
+
+	// Evacuate all users from the room.
+	affected, err := rsAPI.PerformAdminEvacuateRoom(req.Context(), roomID)
+	switch err.(type) {
+	case nil:
+	case eventutil.ErrRoomNoExists:
+		return util.JSONResponse{
+			Code: http.StatusNotFound,
+			JSON: spec.NotFound(err.Error()),
+		}
+	default:
+		logrus.WithError(err).WithField("roomID", roomID).Error("Failed to evacuate room")
+		return util.ErrorResponse(err)
+	}
+
+	// Purge the room.
+	if err = rsAPI.PerformAdminPurgeRoom(context.Background(), roomID); err != nil {
+		logrus.WithError(err).WithField("roomID", roomID).Error("Failed to purge room")
+		return util.ErrorResponse(err)
+	}
+
+	return util.JSONResponse{
+		Code: http.StatusOK,
+		JSON: map[string]interface{}{
+			"kicked_users":  affected,
+			"local_aliases": []string{},
+			"new_room_id":   "",
+		},
+	}
 }
