@@ -366,9 +366,83 @@ func runScaleTest(adminClient *client, users []*client) {
 		prevScale = scale
 	}
 
-	// Summary table.
-	fmt.Println(strings.Repeat("=", 78))
-	fmt.Println("SCALE TEST SUMMARY")
+	// Step 3: Concurrent join throughput test.
+	// Use a fresh user for each concurrency level to avoid "already joined" errors.
+	concurrencyLevels := []int{1, 5, 10, 20, 50}
+	roomsPerTest := 1000
+	var concJoinResults []*benchResult
+
+	fmt.Println("Phase 3: Concurrent admin join throughput test")
+	fmt.Printf("  Rooms per test: %d\n", roomsPerTest)
+	fmt.Printf("  Concurrency levels: %v\n", concurrencyLevels)
+
+	// We need fresh rooms for each concurrency level (can't re-join).
+	// Create them in one batch upfront.
+	totalConcRooms := len(concurrencyLevels) * roomsPerTest
+	fmt.Printf("  Creating %d rooms for concurrency tests...\n", totalConcRooms)
+	concRoomStart := time.Now()
+	concRooms := createRoomsConcurrently(users, totalConcRooms, workers, "conc-join")
+	fmt.Printf("  Done in %v\n\n", time.Since(concRoomStart).Round(time.Second))
+
+	for levelIdx, numWorkers := range concurrencyLevels {
+		// Use an existing bench user (different one per level to start with 0
+		// room memberships in the concurrency test rooms).
+		freshUser := users[(levelIdx+1)%len(users)]
+
+		// Slice of rooms for this concurrency level.
+		startIdx := levelIdx * roomsPerTest
+		endIdx := startIdx + roomsPerTest
+		testRooms := concRooms[startIdx:endIdx]
+
+		result := &benchResult{
+			Name: fmt.Sprintf("Concurrent Join (%d workers)", numWorkers),
+		}
+
+		fmt.Printf("  Testing %d workers, %d rooms...\n", numWorkers, roomsPerTest)
+
+		roomCh := make(chan int, roomsPerTest)
+		for i := 0; i < roomsPerTest; i++ {
+			roomCh <- i
+		}
+		close(roomCh)
+
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+
+		batchStart := time.Now()
+		for w := 0; w < numWorkers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range roomCh {
+					if testRooms[i] == "" {
+						mu.Lock()
+						result.Errors++
+						result.Count++
+						mu.Unlock()
+						continue
+					}
+					elapsed, err := adminClient.adminJoin(testRooms[i], freshUser.userID)
+					mu.Lock()
+					result.Count++
+					if err != nil {
+						result.Errors++
+					} else {
+						result.Durations = append(result.Durations, elapsed)
+					}
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		result.TotalTime = time.Since(batchStart)
+		result.Print()
+		concJoinResults = append(concJoinResults, result)
+	}
+
+	// Summary table — sequential scale tiers.
+	fmt.Println("\n" + strings.Repeat("=", 78))
+	fmt.Println("SEQUENTIAL SCALE TEST SUMMARY")
 	fmt.Println(strings.Repeat("=", 78))
 	fmt.Printf("%-38s  %8s  %8s  %8s  %6s  %6s\n",
 		"Tier", "Mean", "P50", "P95", "P99", "Errors")
@@ -385,6 +459,26 @@ func runScaleTest(adminClient *client, users []*client) {
 	}
 	fmt.Println(strings.Repeat("=", 78))
 
+	// Summary table — concurrent throughput.
+	fmt.Println("\n" + strings.Repeat("=", 78))
+	fmt.Println("CONCURRENT JOIN THROUGHPUT SUMMARY")
+	fmt.Println(strings.Repeat("=", 78))
+	fmt.Printf("%-30s  %8s  %8s  %8s  %8s  %6s\n",
+		"Workers", "Mean", "P50", "P95", "RPS", "Errors")
+	fmt.Println(strings.Repeat("-", 78))
+	for _, r := range concJoinResults {
+		rps := float64(len(r.Durations)) / r.TotalTime.Seconds()
+		fmt.Printf("%-30s  %8v  %8v  %8v  %8.1f  %6d\n",
+			r.Name,
+			r.Mean().Round(time.Millisecond),
+			r.P(50).Round(time.Millisecond),
+			r.P(95).Round(time.Millisecond),
+			rps,
+			r.Errors,
+		)
+	}
+	fmt.Println(strings.Repeat("=", 78))
+
 	// Total stats.
 	var totalJoins int
 	var totalErrors int
@@ -394,7 +488,7 @@ func runScaleTest(adminClient *client, users []*client) {
 		totalErrors += r.Errors
 		totalTime += r.TotalTime
 	}
-	fmt.Printf("\nTotal: %d joins in %v (%d errors)\n",
+	fmt.Printf("\nSequential: %d joins in %v (%d errors)\n",
 		totalJoins, totalTime.Round(time.Second), totalErrors)
 	fmt.Printf("Room creation: %d rooms in %v\n", validRooms, createElapsed.Round(time.Second))
 }
