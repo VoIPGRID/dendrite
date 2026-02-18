@@ -275,12 +275,13 @@ func main() {
 	for i := 0; i < *numUsers; i++ {
 		c := newClient(*baseURL, "")
 		username := fmt.Sprintf("benchuser_%d", i)
-		password := fmt.Sprintf("benchpass_%d_%d", i, time.Now().UnixNano())
+		password := fmt.Sprintf("benchpass_%d", i)
 
-		err := c.register(username, password)
+		// Try login first (user may already exist from create-account)
+		err := c.login(username, password)
 		if err != nil {
-			// User may already exist, try login
-			err = c.login(username, "benchpass_"+fmt.Sprint(i))
+			// Try registration
+			err = c.register(username, password)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Cannot create/login user %s: %v\n", username, err)
 				os.Exit(1)

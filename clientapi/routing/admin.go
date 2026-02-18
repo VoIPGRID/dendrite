@@ -605,6 +605,8 @@ func parseUint64OrDefault(input string, defaultValue uint64) uint64 {
 }
 
 // AdminJoinRoom implements POST /_synapse/admin/v1/join/{roomID}
+// This admin endpoint bypasses invite-only join rules by first inviting
+// the user (using a current room member as inviter), then joining.
 func AdminJoinRoom(
 	req *http.Request, device *api.Device,
 	rsAPI roomserverAPI.ClientRoomserverAPI,
@@ -633,6 +635,7 @@ func AdminJoinRoom(
 		}
 	}
 
+	// Build join content with profile info.
 	profile, err := profileAPI.QueryProfile(req.Context(), request.UserID)
 	joinReq := roomserverAPI.PerformJoinRequest{
 		RoomIDOrAlias: roomID,
@@ -644,30 +647,107 @@ func AdminJoinRoom(
 		joinReq.Content["avatar_url"] = profile.AvatarURL
 	}
 
+	// Try a direct join first (works for public rooms).
 	joinedRoomID, _, joinErr := rsAPI.PerformJoin(req.Context(), &joinReq)
+	if joinErr == nil {
+		return util.JSONResponse{
+			Code: http.StatusOK,
+			JSON: map[string]interface{}{
+				"room_id": joinedRoomID,
+			},
+		}
+	}
+
+	// Direct join failed (likely invite-only room). Admin bypass: find a
+	// current room member, invite the target user on their behalf, then join.
+	validRoomID, err := spec.NewRoomID(roomID)
+	if err != nil {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.InvalidParam("Invalid room ID"),
+		}
+	}
+
+	// Get current room members to find an inviter.
+	var membersRes roomserverAPI.QueryMembershipsForRoomResponse
+	if err = rsAPI.QueryMembershipsForRoom(req.Context(), &roomserverAPI.QueryMembershipsForRoomRequest{
+		RoomID:     roomID,
+		JoinedOnly: true,
+	}, &membersRes); err != nil || len(membersRes.JoinEvents) == 0 {
+		logrus.WithError(err).WithField("roomID", roomID).Warn("No members found for admin join invite")
+		return util.JSONResponse{
+			Code: http.StatusForbidden,
+			JSON: spec.Forbidden("Cannot join: room has no members or join rules prevent access"),
+		}
+	}
+
+	// Use the first joined member as the inviter.
+	var inviterUserID string
+	for _, ev := range membersRes.JoinEvents {
+		if ev.Sender != "" {
+			inviterUserID = ev.Sender
+			break
+		}
+	}
+	if inviterUserID == "" {
+		return util.JSONResponse{
+			Code: http.StatusForbidden,
+			JSON: spec.Forbidden("Cannot find a valid room member to send invite"),
+		}
+	}
+
+	inviter, err := spec.NewUserID(inviterUserID, true)
+	if err != nil {
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+	invitee, err := spec.NewUserID(request.UserID, true)
+	if err != nil {
+		return util.JSONResponse{
+			Code: http.StatusBadRequest,
+			JSON: spec.InvalidParam("Invalid user ID"),
+		}
+	}
+
+	identity, err := cfg.Matrix.SigningIdentityFor(inviter.Domain())
+	if err != nil {
+		logrus.WithError(err).Error("Failed to get signing identity for invite")
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+
+	err = rsAPI.PerformInvite(req.Context(), &roomserverAPI.PerformInviteRequest{
+		InviteInput: roomserverAPI.InviteInput{
+			RoomID:     *validRoomID,
+			Inviter:    *inviter,
+			Invitee:    *invitee,
+			Reason:     "Admin join",
+			IsDirect:   false,
+			KeyID:      identity.KeyID,
+			PrivateKey: identity.PrivateKey,
+			EventTime:  time.Now(),
+		},
+		SendAsServer: string(inviter.Domain()),
+	})
+	if err != nil {
+		logrus.WithError(err).WithField("roomID", roomID).Warn("Admin invite failed")
+		return util.JSONResponse{
+			Code: http.StatusForbidden,
+			JSON: spec.Forbidden("Failed to invite user: " + err.Error()),
+		}
+	}
+
+	// Retry join after invitation.
+	joinedRoomID, _, joinErr = rsAPI.PerformJoin(req.Context(), &joinReq)
 	if joinErr != nil {
-		switch e := joinErr.(type) {
-		case roomserverAPI.ErrInvalidID:
-			return util.JSONResponse{
-				Code: http.StatusBadRequest,
-				JSON: spec.Unknown(e.Error()),
-			}
-		case roomserverAPI.ErrNotAllowed:
-			return util.JSONResponse{
-				Code: http.StatusForbidden,
-				JSON: spec.Forbidden(e.Error()),
-			}
-		case eventutil.ErrRoomNoExists:
-			return util.JSONResponse{
-				Code: http.StatusNotFound,
-				JSON: spec.NotFound(e.Error()),
-			}
-		default:
-			logrus.WithError(joinErr).WithField("roomID", roomID).Error("Failed to admin join room")
-			return util.JSONResponse{
-				Code: http.StatusInternalServerError,
-				JSON: spec.InternalServerError{},
-			}
+		logrus.WithError(joinErr).WithField("roomID", roomID).Error("Failed to join room after admin invite")
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.Unknown("Invited but failed to join: " + joinErr.Error()),
 		}
 	}
 

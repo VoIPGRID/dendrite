@@ -24,6 +24,7 @@
 /docker/build
 /logs
 /jetstream
+/voipgrid
 
 # Architecture specific extensions/prefixes
 *.[568vq]
@@ -81,3 +82,6 @@ go.work*
 
 # helm chart
 helm/dendrite/charts/
+
+# agents
+CLAUDE.md
