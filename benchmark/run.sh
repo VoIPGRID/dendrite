@@ -13,6 +13,12 @@ USERS=10
 CONCURRENT=10
 SHARED_SECRET="benchmarksecret"
 BASE_URL="http://localhost:8008"
+BENCHMARKS="all"
+JSON_OUTPUT="benchmark/results.json"
+DURATION="60s"
+MESSAGE_COUNT=1000
+PPROF_URL="http://localhost:6060"
+SYNAPSE_BASELINE=""
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -21,14 +27,27 @@ while [[ $# -gt 0 ]]; do
         --users) USERS="$2"; shift 2 ;;
         --concurrent) CONCURRENT="$2"; shift 2 ;;
         --url) BASE_URL="$2"; shift 2 ;;
+        --benchmarks) BENCHMARKS="$2"; shift 2 ;;
+        --json-output) JSON_OUTPUT="$2"; shift 2 ;;
+        --duration) DURATION="$2"; shift 2 ;;
+        --message-count) MESSAGE_COUNT="$2"; shift 2 ;;
+        --pprof-url) PPROF_URL="$2"; shift 2 ;;
+        --synapse-baseline) SYNAPSE_BASELINE="$2"; shift 2 ;;
         --help|-h)
-            echo "Usage: $0 [--rooms N] [--users N] [--concurrent N] [--url URL]"
+            echo "Usage: $0 [OPTIONS]"
             echo ""
             echo "Options:"
-            echo "  --rooms N       Number of rooms to create (default: 100)"
-            echo "  --users N       Number of test users (default: 10)"
-            echo "  --concurrent N  Concurrent workers (default: 10)"
-            echo "  --url URL       Dendrite base URL (default: http://localhost:8008)"
+            echo "  --rooms N             Number of rooms to create (default: 100)"
+            echo "  --users N             Number of test users (default: 10)"
+            echo "  --concurrent N        Concurrent workers (default: 10)"
+            echo "  --url URL             Dendrite base URL (default: http://localhost:8008)"
+            echo "  --benchmarks LIST     Comma-separated benchmarks (default: all)"
+            echo "                        Options: incremental-sync,sliding-sync,message-send,mixed,profile,report"
+            echo "  --json-output PATH    Path for JSON results (default: benchmark/results.json)"
+            echo "  --duration DUR        Mixed workload duration (default: 60s)"
+            echo "  --message-count N     Messages for message-send benchmark (default: 1000)"
+            echo "  --pprof-url URL       Dendrite pprof endpoint (default: http://localhost:6060)"
+            echo "  --synapse-baseline F  Path to Synapse baseline JSON for comparison"
             exit 0
             ;;
         *) echo "Unknown option: $1"; exit 1 ;;
@@ -115,18 +134,38 @@ echo "  Admin token obtained."
 # Step 5: Run benchmark
 echo "[5/5] Running benchmark..."
 echo ""
-"$BENCHMARK_DIR/dendrite-benchmark" \
-    -url "$BASE_URL" \
-    -admin-token "$ADMIN_TOKEN" \
-    -rooms "$ROOMS" \
-    -users "$USERS" \
-    -concurrent "$CONCURRENT" \
+
+BENCH_ARGS=(
+    -url "$BASE_URL"
+    -admin-token "$ADMIN_TOKEN"
+    -rooms "$ROOMS"
+    -users "$USERS"
+    -concurrent "$CONCURRENT"
+    -benchmarks "$BENCHMARKS"
+    -duration "$DURATION"
+    -message-count "$MESSAGE_COUNT"
+    -pprof-url "$PPROF_URL"
+)
+
+if [ -n "$JSON_OUTPUT" ]; then
+    BENCH_ARGS+=(-json-output "$JSON_OUTPUT")
+fi
+
+if [ -n "$SYNAPSE_BASELINE" ]; then
+    BENCH_ARGS+=(-synapse-baseline "$SYNAPSE_BASELINE")
+fi
+
+"$BENCHMARK_DIR/dendrite-benchmark" "${BENCH_ARGS[@]}" \
     2>&1 | tee "$BENCHMARK_DIR/results.txt"
 
 echo ""
 echo "============================================"
 echo "  Benchmark complete!"
 echo "  Results saved to: $BENCHMARK_DIR/results.txt"
+if [ -n "$JSON_OUTPUT" ]; then
+    echo "  JSON results:   $JSON_OUTPUT"
+fi
+echo "  Report:          benchmark/report.txt"
 echo ""
 echo "  To clean up: cd $BENCHMARK_DIR && docker compose down -v"
 echo "============================================"
