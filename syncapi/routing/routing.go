@@ -18,6 +18,7 @@ import (
 	"github.com/element-hq/dendrite/internal/httputil"
 	"github.com/element-hq/dendrite/roomserver/api"
 	"github.com/element-hq/dendrite/setup/config"
+	"github.com/element-hq/dendrite/syncapi/slidingsync"
 	"github.com/element-hq/dendrite/syncapi/storage"
 	"github.com/element-hq/dendrite/syncapi/sync"
 	userapi "github.com/element-hq/dendrite/userapi/api"
@@ -36,6 +37,7 @@ func Setup(
 	lazyLoadCache caching.LazyLoadCache,
 	fts fulltext.Indexer,
 	rateLimits *httputil.RateLimits,
+	ssHandler *slidingsync.Handler,
 ) {
 	v1unstablemux := csMux.PathPrefix("/{apiversion:(?:v1|unstable)}/").Subrouter()
 	v3mux := csMux.PathPrefix("/{apiversion:(?:r0|v3)}/").Subrouter()
@@ -192,4 +194,15 @@ func Setup(
 			return GetMemberships(req, device, vars["roomID"], syncDB, rsAPI, membership, notMembership, at)
 		}, httputil.WithAllowGuests()),
 	).Methods(http.MethodGet, http.MethodOptions)
+
+	// MSC4186 Simplified Sliding Sync — uses its own path prefix distinct from
+	// the v1/unstable subrouter above.
+	if ssHandler != nil {
+		unstableMSC4186 := csMux.PathPrefix("/_matrix/client/unstable/org.matrix.simplified_msc3575/").Subrouter()
+		unstableMSC4186.Handle("/sync",
+			httputil.MakeAuthAPI("sliding_sync", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+				return ssHandler.OnSlidingSync(req, device)
+			}),
+		).Methods(http.MethodPost, http.MethodOptions)
+	}
 }
