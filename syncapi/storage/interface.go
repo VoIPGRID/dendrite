@@ -17,6 +17,7 @@ import (
 	"github.com/element-hq/dendrite/roomserver/api"
 	rstypes "github.com/element-hq/dendrite/roomserver/types"
 	"github.com/element-hq/dendrite/syncapi/storage/shared"
+	"github.com/element-hq/dendrite/syncapi/storage/tables"
 	"github.com/element-hq/dendrite/syncapi/synctypes"
 	"github.com/element-hq/dendrite/syncapi/types"
 	userapi "github.com/element-hq/dendrite/userapi/api"
@@ -105,6 +106,11 @@ type DatabaseTransaction interface {
 	GetPresences(ctx context.Context, userID []string) ([]*types.PresenceInternal, error)
 	PresenceAfter(ctx context.Context, after types.StreamPosition, filter synctypes.EventFilter) (map[string]*types.PresenceInternal, error)
 	RelationsFor(ctx context.Context, roomID, eventID, relType, eventType string, from, to types.StreamPosition, backwards bool, limit int) (events []types.StreamEvent, prevBatch, nextBatch string, err error)
+	// SlidingSyncConnection returns the stored position and state JSON for a sliding sync connection.
+	// Returns sql.ErrNoRows if no connection state has been persisted.
+	SlidingSyncConnection(ctx context.Context, userID, deviceID, connID string) (pos int64, stateJSON string, err error)
+	// SlidingSyncConnectionsForUser returns all persisted connections for a user.
+	SlidingSyncConnectionsForUser(ctx context.Context, userID string) ([]tables.SlidingSyncConnectionRow, error)
 }
 
 type Database interface {
@@ -181,6 +187,12 @@ type Database interface {
 		roomID string, pos types.TopologyToken,
 		membership, notMembership *string,
 	) (eventIDs []string, err error)
+	// UpsertSlidingSyncConnection creates or updates a sliding sync connection.
+	UpsertSlidingSyncConnection(ctx context.Context, userID, deviceID, connID string, pos int64, stateJSON string) error
+	// DeleteSlidingSyncConnection removes a sliding sync connection.
+	DeleteSlidingSyncConnection(ctx context.Context, userID, deviceID, connID string) error
+	// DeleteExpiredSlidingSyncConnections removes connections not active since the given Unix timestamp.
+	DeleteExpiredSlidingSyncConnections(ctx context.Context, beforeUnix int64) error
 }
 
 type Presence interface {

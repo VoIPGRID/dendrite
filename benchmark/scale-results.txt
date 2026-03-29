@@ -1,0 +1,13 @@
+Connected to server.
+Creating 10 test users...
+  10 users ready.
+
+=== Admin Join Scale Test ===
+  Scales: [10 100 1000 10000]
+  Target: join one user into all rooms progressively
+
+Phase 1: Creating 10000 rooms (30 workers)...
+  Progress: 1000/10000 rooms
+  Progress: 2000/10000 rooms
+  Progress: 3000/10000 rooms
+  Progress: 4000/10000 rooms

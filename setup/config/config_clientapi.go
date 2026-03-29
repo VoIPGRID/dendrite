@@ -49,6 +49,10 @@ type ClientAPI struct {
 	// was successful
 	RecaptchaSiteVerifyAPI string `yaml:"recaptcha_siteverify_api"`
 
+	// VoIPGrid SSO URL for nl.voys.single_user login type.
+	// When set, enables custom auth that validates tokens against this endpoint.
+	VoysSSOURL string `yaml:"voys_sso_url"`
+
 	// TURN options
 	TURN TURN `yaml:"turn"`
 

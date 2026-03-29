@@ -219,6 +219,11 @@ client_api:
     exempt_user_ids:
     #  - "@user:domain.com"
 
+  # VoIPGrid SSO: URL of the SSO validation endpoint for nl.voys.single_user login.
+  # When set, the nl.voys.single_user login flow is advertised and tokens are
+  # validated by POSTing to this URL. Leave empty to disable.
+  # voys_sso_url: "https://sso.example.com/api/validate-token/"
+
 # Configuration for the Federation API.
 federation_api:
   # How many times we will try to resend a failed transaction to a specific server. The

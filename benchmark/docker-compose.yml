@@ -1,0 +1,49 @@
+version: "3.4"
+
+services:
+  postgres:
+    hostname: postgres
+    image: postgres:15-alpine
+    restart: "no"
+    volumes:
+      - dendrite_bench_pg:/var/lib/postgresql/data
+    environment:
+      POSTGRES_PASSWORD: benchsecret
+      POSTGRES_USER: dendrite
+      POSTGRES_DATABASE: dendrite
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dendrite"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+    networks:
+      - bench
+
+  dendrite:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    hostname: dendrite
+    ports:
+      - "8008:8008"
+    volumes:
+      - ./dendrite.yaml:/etc/dendrite/dendrite.yaml
+      - ./matrix_key.pem:/etc/dendrite/matrix_key.pem
+      - dendrite_bench_media:/var/dendrite/media
+      - dendrite_bench_jetstream:/var/dendrite/jetstream
+      - dendrite_bench_search:/var/dendrite/searchindex
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - bench
+    restart: "no"
+
+networks:
+  bench:
+
+volumes:
+  dendrite_bench_pg:
+  dendrite_bench_media:
+  dendrite_bench_jetstream:
+  dendrite_bench_search:

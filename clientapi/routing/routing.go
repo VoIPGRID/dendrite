@@ -249,6 +249,37 @@ func Setup(
 		}),
 	).Methods(http.MethodGet, http.MethodOptions)
 
+	// Synapse-compatible admin APIs for VoIPGrid services
+	synapseAdminRouter.Handle("/admin/v1/join/{roomID}",
+		httputil.MakeAdminAPI("admin_join_room", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			return AdminJoinRoom(req, device, rsAPI, userAPI, cfg)
+		}),
+	).Methods(http.MethodPost, http.MethodOptions)
+
+	synapseAdminRouter.Handle("/admin/v1/rooms/{roomID}/make_room_admin",
+		httputil.MakeAdminAPI("admin_make_room_admin", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			return AdminMakeRoomAdmin(req, rsAPI, cfg)
+		}),
+	).Methods(http.MethodPost, http.MethodOptions)
+
+	synapseAdminRouter.Handle("/admin/v1/rooms/{roomID}/members",
+		httputil.MakeAdminAPI("admin_get_room_members", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			return AdminGetRoomMembers(req, rsAPI)
+		}),
+	).Methods(http.MethodGet, http.MethodOptions)
+
+	synapseAdminRouter.Handle("/admin/v1/deactivate/{userID}",
+		httputil.MakeAdminAPI("admin_deactivate_user", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			return AdminDeactivateUser(req, cfg, userAPI, rsAPI)
+		}),
+	).Methods(http.MethodPost, http.MethodOptions)
+
+	synapseAdminRouter.Handle("/admin/v2/rooms/{roomID}",
+		httputil.MakeAdminAPI("admin_delete_room", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			return AdminDeleteRoom(req, rsAPI)
+		}),
+	).Methods(http.MethodDelete, http.MethodOptions)
+
 	// server notifications
 	if cfg.Matrix.ServerNotices.Enabled {
 		logrus.Info("Enabling server notices at /_synapse/admin/v1/send_server_notice")

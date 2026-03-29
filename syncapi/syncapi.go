@@ -26,6 +26,7 @@ import (
 	"github.com/element-hq/dendrite/syncapi/notifier"
 	"github.com/element-hq/dendrite/syncapi/producers"
 	"github.com/element-hq/dendrite/syncapi/routing"
+	"github.com/element-hq/dendrite/syncapi/slidingsync"
 	"github.com/element-hq/dendrite/syncapi/storage"
 	"github.com/element-hq/dendrite/syncapi/streams"
 	"github.com/element-hq/dendrite/syncapi/sync"
@@ -145,9 +146,17 @@ func AddPublicRoutes(
 
 	rateLimits := httputil.NewRateLimits(&dendriteCfg.ClientAPI.RateLimiting)
 
+	// Initialise sliding sync handler (MSC4186).
+	var ssHandler *slidingsync.Handler
+	if dendriteCfg.SyncAPI.SlidingSync.Enabled {
+		ssCfg := &dendriteCfg.SyncAPI.SlidingSync
+		ssConnMgr := slidingsync.NewConnManager(syncDB, ssCfg)
+		ssHandler = slidingsync.NewHandler(ssConnMgr, ssCfg)
+	}
+
 	routing.Setup(
 		routers.Client, requestPool, syncDB, userAPI,
 		rsAPI, &dendriteCfg.SyncAPI, caches, fts,
-		rateLimits,
+		rateLimits, ssHandler,
 	)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/element-hq/dendrite/internal/eventutil"
 	"github.com/element-hq/dendrite/roomserver/api"
 	rstypes "github.com/element-hq/dendrite/roomserver/types"
+	"github.com/element-hq/dendrite/syncapi/storage/tables"
 	"github.com/element-hq/dendrite/syncapi/synctypes"
 	"github.com/element-hq/dendrite/syncapi/types"
 	userapi "github.com/element-hq/dendrite/userapi/api"
@@ -810,4 +811,14 @@ func (d *DatabaseTransaction) RelationsFor(ctx context.Context, roomID, eventID,
 	}
 
 	return events, prevBatch, nextBatch, nil
+}
+
+// SlidingSyncConnection returns the stored position and state JSON for a sliding sync connection.
+func (d *DatabaseTransaction) SlidingSyncConnection(ctx context.Context, userID, deviceID, connID string) (int64, string, error) {
+	return d.SlidingSyncConnections.SelectConnection(ctx, d.txn, userID, deviceID, connID)
+}
+
+// SlidingSyncConnectionsForUser returns all persisted connections for a user.
+func (d *DatabaseTransaction) SlidingSyncConnectionsForUser(ctx context.Context, userID string) ([]tables.SlidingSyncConnectionRow, error) {
+	return d.SlidingSyncConnections.SelectAllConnectionsForUser(ctx, d.txn, userID)
 }

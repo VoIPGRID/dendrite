@@ -94,6 +94,10 @@ func NewDatabase(ctx context.Context, cm *sqlutil.Connections, dbProperties *con
 	if err != nil {
 		return nil, err
 	}
+	slidingSyncConns, err := NewPostgresSlidingSyncConnectionsTable(d.db)
+	if err != nil {
+		return nil, err
+	}
 
 	// apply migrations which need multiple tables
 	m := sqlutil.NewMigrator(d.db)
@@ -122,10 +126,11 @@ func NewDatabase(ctx context.Context, cm *sqlutil.Connections, dbProperties *con
 		SendToDevice:        sendToDevice,
 		Receipts:            receipts,
 		Memberships:         memberships,
-		NotificationData:    notificationData,
-		Ignores:             ignores,
-		Presence:            presence,
-		Relations:           relations,
+		NotificationData:         notificationData,
+		Ignores:                  ignores,
+		Presence:                 presence,
+		Relations:                relations,
+		SlidingSyncConnections:   slidingSyncConns,
 	}
 	return &d, nil
 }

@@ -43,6 +43,9 @@ func Login(
 		if len(cfg.Derived.ApplicationServices) > 0 {
 			loginFlows = append(loginFlows, flow{Type: authtypes.LoginTypeApplicationService})
 		}
+		if cfg.VoysSSOURL != "" {
+			loginFlows = append(loginFlows, flow{Type: authtypes.LoginTypeVoysSingleUser})
+		}
 		// TODO: support other forms of login, depending on config options
 		return util.JSONResponse{
 			Code: http.StatusOK,

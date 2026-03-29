@@ -46,9 +46,10 @@ type Database struct {
 	Receipts            tables.Receipts
 	Memberships         tables.Memberships
 	NotificationData    tables.NotificationData
-	Ignores             tables.Ignores
-	Presence            tables.Presence
-	Relations           tables.Relations
+	Ignores                  tables.Ignores
+	Presence                 tables.Presence
+	Relations                tables.Relations
+	SlidingSyncConnections   tables.SlidingSyncConnections
 }
 
 func (d *Database) NewDatabaseSnapshot(ctx context.Context) (*DatabaseTransaction, error) {
@@ -626,4 +627,25 @@ func (d *Database) SelectMemberships(
 	membership, notMembership *string,
 ) (eventIDs []string, err error) {
 	return d.Memberships.SelectMemberships(ctx, nil, roomID, pos, membership, notMembership)
+}
+
+// UpsertSlidingSyncConnection creates or updates a sliding sync connection.
+func (d *Database) UpsertSlidingSyncConnection(ctx context.Context, userID, deviceID, connID string, pos int64, stateJSON string) error {
+	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		return d.SlidingSyncConnections.UpsertConnection(ctx, txn, userID, deviceID, connID, pos, stateJSON)
+	})
+}
+
+// DeleteSlidingSyncConnection removes a sliding sync connection.
+func (d *Database) DeleteSlidingSyncConnection(ctx context.Context, userID, deviceID, connID string) error {
+	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		return d.SlidingSyncConnections.DeleteConnection(ctx, txn, userID, deviceID, connID)
+	})
+}
+
+// DeleteExpiredSlidingSyncConnections removes connections not active since the given Unix timestamp.
+func (d *Database) DeleteExpiredSlidingSyncConnections(ctx context.Context, beforeUnix int64) error {
+	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		return d.SlidingSyncConnections.DeleteExpiredConnections(ctx, txn, beforeUnix)
+	})
 }

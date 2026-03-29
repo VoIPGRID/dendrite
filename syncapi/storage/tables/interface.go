@@ -232,3 +232,22 @@ type Relations interface {
 	// "from" or want to work forwards and don't have a "to").
 	SelectMaxRelationID(ctx context.Context, txn *sql.Tx) (id int64, err error)
 }
+
+// SlidingSyncConnections tracks sliding sync connection state for persistence
+// across server restarts.
+type SlidingSyncConnections interface {
+	UpsertConnection(ctx context.Context, txn *sql.Tx, userID, deviceID, connID string, pos int64, stateJSON string) error
+	SelectConnection(ctx context.Context, txn *sql.Tx, userID, deviceID, connID string) (pos int64, stateJSON string, err error)
+	DeleteConnection(ctx context.Context, txn *sql.Tx, userID, deviceID, connID string) error
+	DeleteExpiredConnections(ctx context.Context, txn *sql.Tx, beforeUnix int64) error
+	SelectAllConnectionsForUser(ctx context.Context, txn *sql.Tx, userID string) (connections []SlidingSyncConnectionRow, err error)
+}
+
+// SlidingSyncConnectionRow represents a single connection state row.
+type SlidingSyncConnectionRow struct {
+	UserID    string
+	DeviceID  string
+	ConnID    string
+	Pos       int64
+	StateJSON string
+}
